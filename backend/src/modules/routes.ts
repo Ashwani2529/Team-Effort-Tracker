@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
+import mongoose from 'mongoose';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { deliverableInputSchema } from '@effort-tracker/shared';
@@ -17,6 +18,20 @@ const scope = (req: any) => ({ organizationId: req.access.organizationId, portfo
 const audit = (req: any, action: string, entityType: string, entityId: string, before?: unknown, after?: unknown) => AuditEvent.create({ ...scope(req), actorMode: req.access.role, action, entityType, entityId, before, after });
 const canManageEntry = (req: any, memberId: unknown) => req.access.role === 'admin' || String(memberId || '') === String(req.access.memberId);
 const slug = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+async function notifyAssignment(req: any, item: any, previousAssigneeId?: unknown) {
+  try {
+    const assigneeId = String(item.primaryAssigneeId || '');
+    if (!assigneeId || assigneeId === String(previousAssigneeId || '')) return;
+    const identities: any[] = [{ legacyId: assigneeId }];
+    if (mongoose.isValidObjectId(assigneeId)) identities.push({ _id: assigneeId });
+    const member = await Member.findOne({ ...scope(req), archivedAt: null, $or: identities }, { _id: 1 }).lean();
+    if (!member) return;
+    const notification = await Notification.create({ ...scope(req), userId: member._id, type: 'task_assigned', title: 'New task assigned', body: item.title, entityType: 'deliverable', entityId: String(item._id) });
+    req.app.get('io')?.to(`member:${member._id}`).emit('assignment:created', { id: String(notification._id), taskId: String(item._id), title: item.title, assigneeId: String(member._id) });
+  } catch (error) {
+    req.log?.error({ error }, 'Unable to create assignment notification');
+  }
+}
 const taxonomySchema = z.object({ name: z.string().trim().min(1).max(80), color: z.string().regex(/^#[0-9a-fA-F]{6}$/) });
 async function validateFlags(req: any, flagIds: string[]): Promise<string[]> {
   const unique = [...new Set(flagIds)];
@@ -94,7 +109,7 @@ router.get('/projects/:projectId/snapshot', async (req, res) => {
   const [project, towers, flags, members, deliverables, worklogs, leaves, rosterOverrides, activity, directory, notifications] = await Promise.all([
     Project.findById(req.params.projectId).lean(), Tower.find({ ...q, archivedAt: null }).sort({ name: 1 }).lean(), Flag.find({ ...q, archivedAt: null }).sort({ name: 1 }).lean(), Member.find({ ...q, archivedAt: null }).sort({ name: 1 }).lean(),
     Deliverable.find({ ...q, deletedAt: null }).sort({ updatedAt: -1 }).lean(), Worklog.find({ ...q, deletedAt: null }).sort({ createdAt: -1 }).lean(), Leave.find(q).lean(), RosterOverride.find(q).sort({ date: 1 }).lean(), LegacyActivity.find(q).sort({ at: -1 }).limit(100).lean(),
-    DirectoryContact.find(q).lean(), Notification.find(q).sort({ createdAt: -1 }).limit(50).lean()
+    DirectoryContact.find(q).lean(), Notification.find({ ...q, userId: req.access!.memberId }).sort({ createdAt: -1 }).limit(50).lean()
   ]);
   const worklogsByDeliverable = new Map<string, any[]>();
   for (const worklog of worklogs) { const key = String(worklog.deliverableId); worklogsByDeliverable.set(key, [...(worklogsByDeliverable.get(key) || []), worklog]); }
@@ -199,7 +214,9 @@ router.post('/projects/:projectId/deliverables', requireCapability('edit'), asyn
   input.flagIds = await validateFlags(req, input.flagIds);
   const { completionDate, deploymentDate } = statusDates(undefined, input.status, nowDate, input);
   const item = await Deliverable.create({ ...scope(req), ...input, completionDate, deploymentDate, sourceSystem: 'native', contributorIds: [...new Set(input.contributorIds.filter((id) => id !== input.primaryAssigneeId))], statusHistory: [{ status: input.status, at: new Date() }] });
-  await audit(req, 'deliverable.created', 'deliverable', String(item._id), undefined, item.toObject()); req.app.get('io')?.to(`project:${req.params.projectId}`).emit('deliverable:created', item); res.status(201).json(item);
+  await audit(req, 'deliverable.created', 'deliverable', String(item._id), undefined, item.toObject());
+  await notifyAssignment(req, item);
+  req.app.get('io')?.to(`project:${req.params.projectId}`).emit('deliverable:created', item); res.status(201).json(item);
 });
 
 router.put('/projects/:projectId/deliverables/:id', requireCapability('edit'), async (req, res) => {
@@ -212,7 +229,9 @@ router.put('/projects/:projectId/deliverables/:id', requireCapability('edit'), a
   const before = current.toObject(), { completionDate, deploymentDate } = statusDates(current, input.status, istDate(), input);
   Object.assign(current, input, { completionDate, deploymentDate, contributorIds: [...new Set(input.contributorIds.filter((id) => id !== input.primaryAssigneeId))] });
   if (before.status !== input.status) current.statusHistory.push({ status: input.status, at: new Date() } as any);
-  await current.save(); await audit(req, 'deliverable.updated', 'deliverable', String(current._id), before, current.toObject()); req.app.get('io')?.to(`project:${req.params.projectId}`).emit('deliverable:updated', current); res.json(current);
+  await current.save(); await audit(req, 'deliverable.updated', 'deliverable', String(current._id), before, current.toObject());
+  await notifyAssignment(req, current, before.primaryAssigneeId);
+  req.app.get('io')?.to(`project:${req.params.projectId}`).emit('deliverable:updated', current); res.json(current);
 });
 
 router.patch('/projects/:projectId/deliverables/:id/flags', requireCapability('edit'), async (req, res) => {
