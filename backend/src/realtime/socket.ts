@@ -15,6 +15,7 @@ export function configureSockets(io: Server): void {
     } catch (error) { next(error as Error); }
   });
   io.on('connection', (socket) => {
+    void socket.join(`member:${socket.data.projectSession.memberId}`);
     socket.on('project:join', async (projectId: string, reply?: (value: unknown) => void) => {
       if (socket.data.projectSession?.projectId !== projectId) { reply?.({ ok: false, error: 'forbidden' }); return; }
       await socket.join(`project:${projectId}`); reply?.({ ok: true });

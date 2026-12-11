@@ -23,6 +23,22 @@ function socketServerUrl() {
   if (!apiUrl || apiUrl.startsWith('/')) return '/';
   try { return new URL(apiUrl, window.location.origin).origin; } catch { return '/'; }
 }
+async function enableBrowserNotifications() {
+  if (!('Notification' in window)) return false;
+  if (Notification.permission === 'granted') return true;
+  if (Notification.permission === 'denied') return false;
+  return (await Notification.requestPermission()) === 'granted';
+}
+async function showAssignmentNotification(projectId: string, taskId: string, title: string) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const options: NotificationOptions = { body: title, icon: '/app-icon.svg', badge: '/app-icon.svg', tag: `assignment-${taskId}`, data: { url: `/p/${projectId}/overview` } };
+  if ('serviceWorker' in navigator) {
+    const registration = await navigator.serviceWorker.ready;
+    await registration.showNotification('New task assigned', options);
+  } else {
+    new Notification('New task assigned', options);
+  }
+}
 
 export interface PageContext { snapshot: Snapshot; search: string; setSearch: (v: string) => void; period: string; setPeriod: (v: string) => void; openTask: (id?: string) => void }
 export function Shell({ projects }: { projects: PublicProject[] }) {
@@ -37,6 +53,11 @@ export function Shell({ projects }: { projects: PublicProject[] }) {
     const socket = io(socketServerUrl(), { withCredentials: true });
     socket.emit('project:join', projectId);
     ['deliverable:created', 'deliverable:updated', 'deliverable:deleted', 'roster:updated'].forEach((event) => socket.on(event, () => { client.invalidateQueries({ queryKey: ['snapshot', projectId] }); client.invalidateQueries({ queryKey: ['analytics', projectId] }); }));
+    socket.on('assignment:created', (assignment: { taskId: string; title: string; assigneeId: string }) => {
+      if (assignment.assigneeId !== snapshot.data.access.memberId) return;
+      void showAssignmentNotification(projectId, assignment.taskId, assignment.title);
+      void client.invalidateQueries({ queryKey: ['snapshot', projectId] });
+    });
     return () => { socket.disconnect(); };
   }, [client, projectId, snapshot.data]);
   const admin = useMutation({ mutationFn: (password?: string) => call('/projects/' + projectId + '/admin-mode', { method: 'POST', body: JSON.stringify(password ? { password } : {}) }), onSuccess: async () => { setAdminDialog(false); setAdminPassword(''); await client.invalidateQueries({ queryKey: ['snapshot', projectId] }); }, onError: (error) => { if (error instanceof ApiError && error.payload?.error === 'admin_password_required') setAdminDialog(true); } });
@@ -59,7 +80,7 @@ export function Shell({ projects }: { projects: PublicProject[] }) {
     </aside>
     <main><header className="topbar"><button className="icon-button mobile-only" aria-label="Open navigation" onClick={() => setMobile(true)}><Menu size={19} /></button><div className="crumb"><FolderKanban size={16} /><span>{project?.name}</span></div><div className="global-search"><Search size={16} /><input ref={searchInput} aria-label="Search deliverables" placeholder="Search tasks, people, towers, tags…" value={search} onFocus={() => setSearchFocused(true)} onBlur={() => window.setTimeout(() => setSearchFocused(false), 120)} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Escape') { setSearch(''); setSearchFocused(false); searchInput.current?.blur(); } }} /><kbd>Ctrl K</kbd>{searchFocused && search.trim() && <div className="search-results">{searchResults.map((item) => <button key={item._id} onMouseDown={(event) => { event.preventDefault(); setTaskId(item._id); setSearchFocused(false); }}><strong>{item.title}</strong><span>{item.ticket || 'No ticket'} · {snapshot.data.towers.find((tower) => tower._id === item.towerId || tower.legacyId === item.towerId)?.name || 'No tower'}</span></button>)}{!searchResults.length && <p>No matching tasks.</p>}</div>}</div>
       <button className={isAdmin ? 'admin-toggle on' : 'admin-toggle'} title={isAdmin ? 'Return to Team mode' : 'Switch to Admin mode'} onClick={() => isAdmin ? team.mutate() : snapshot.data.access.adminVerified ? admin.mutate(undefined) : setAdminDialog(true)}><span>Admin</span><i /></button>
-      <button className="icon-button" title="Toggle theme" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}</button><div className="popover-wrap"><button className="icon-button" title="Notifications" onClick={() => setBell(!bell)}><Bell size={18} />{unread > 0 && <i>{unread}</i>}</button>{bell && <div className="notification-popover"><div><strong>Notifications</strong><span>{unread} unread</span></div>{snapshot.data.notifications.length ? snapshot.data.notifications.map((notification) => <button key={notification._id} className={notification.readAt ? '' : 'unread'} onClick={() => notification.entityId && setTaskId(notification.entityId)}><strong>{notification.title}</strong><span>{notification.body}</span></button>) : <p>You're all caught up.</p>}</div>}</div></header>
+      <button className="icon-button" title="Toggle theme" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}</button><div className="popover-wrap"><button className="icon-button" title="Notifications" onClick={() => { void enableBrowserNotifications(); setBell(!bell); }}><Bell size={18} />{unread > 0 && <i>{unread}</i>}</button>{bell && <div className="notification-popover"><div><strong>Notifications</strong><span>{unread} unread</span></div>{snapshot.data.notifications.length ? snapshot.data.notifications.map((notification) => <button key={notification._id} className={notification.readAt ? '' : 'unread'} onClick={() => notification.entityId && setTaskId(notification.entityId)}><strong>{notification.title}</strong><span>{notification.body}</span></button>) : <p>You're all caught up.</p>}</div>}</div></header>
       <Outlet context={{ ...ctx, openTask: setTaskId, taskId, closeTask: () => setTaskId(undefined) }} />
     </main>
     {adminDialog && <div className="modal-backdrop" role="presentation" onMouseDown={() => setAdminDialog(false)}><div className="password-dialog" role="dialog" aria-modal="true" aria-labelledby="admin-title" onMouseDown={(event) => event.stopPropagation()}><button className="dialog-close" onClick={() => setAdminDialog(false)}><X size={16} /></button><div className="gate-icon"><ShieldCheck /></div><span className="eyebrow">Premium access</span><h2 id="admin-title">Switch to Admin mode</h2><p>Enter this project's Admin password once. The authorization remains available for mode switching until this 30-day project session expires.</p><label>Admin password<input type="password" autoFocus autoComplete="current-password" value={adminPassword} onChange={(e) => setAdminPassword(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && adminPassword.length >= 8 && admin.mutate(adminPassword)} /></label>{admin.error && <div className="error-banner">{admin.error.message}</div>}<button className="button primary" disabled={adminPassword.length < 8 || admin.isPending} onClick={() => admin.mutate(adminPassword)}>{admin.isPending ? 'Checking…' : 'Switch mode'}</button></div></div>}

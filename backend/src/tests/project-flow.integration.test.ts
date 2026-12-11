@@ -74,6 +74,10 @@ integration('member-bound project flow', () => {
       completionDate: null, deploymentDate: null, estimatedHours: 8, blocked: false, blockReason: '', toBeDeployed: false,
       plannedDeploymentDate: null, defects: 0, escapedDefects: 0, testsTotal: 0, testsAutomated: 0, automatedDeployment: false, hoursSaved: 0
     }).expect(201);
+    snapshot = await member.get(`/api/v1/projects/${projectId}/snapshot`).expect(200);
+    expect(snapshot.body.notifications).toContainEqual(expect.objectContaining({ type: 'task_assigned', title: 'New task assigned', body: 'Ship integration flow', entityId: task.body._id }));
+    const creatorSnapshot = await creator.get(`/api/v1/projects/${projectId}/snapshot`).expect(200);
+    expect(creatorSnapshot.body.notifications).not.toContainEqual(expect.objectContaining({ entityId: task.body._id }));
 
     const comment = await member.post(`/api/v1/projects/${projectId}/deliverables/${task.body._id}/comments`).send({ text: 'Identity is preserved' }).expect(201);
     const worklog = await member.post(`/api/v1/projects/${projectId}/deliverables/${task.body._id}/worklogs`).send({ workDate: '2026-11-24', minutes: 45, note: 'Validated the release path' }).expect(201);
@@ -95,6 +99,7 @@ integration('member-bound project flow', () => {
 
     await member.patch(`/api/v1/projects/${projectId}/deliverables/${task.body._id}/status`).send({ status: 'done', version: refreshed.__v }).expect(200);
     snapshot = await member.get(`/api/v1/projects/${projectId}/snapshot`).expect(200);
-    expect(snapshot.body.deliverables.find((value: any) => value._id === task.body._id)).toMatchObject({ status: 'done', completionDate: '2026-11-24' });
+    const currentIstDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    expect(snapshot.body.deliverables.find((value: any) => value._id === task.body._id)).toMatchObject({ status: 'done', completionDate: currentIstDate });
   }, 120_000);
 });
